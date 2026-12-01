@@ -6,6 +6,7 @@ import EditView from '../views/EditView.vue'
 import BudgetView from '../views/BudgetView.vue'
 import CategoriesView from '../views/CategoriesView.vue'
 import ImportView from '../views/ImportView.vue'
+import AhorroView from '../views/AhorroView.vue'
 import LoginView from '../views/LoginView.vue'
 
 import { useAuthStore } from '../stores/auth'
@@ -21,6 +22,7 @@ const router = createRouter({
     { path: '/budget', name: 'budget', component: BudgetView },
     { path: '/categories', name: 'categories', component: CategoriesView },
     { path: '/import', name: 'import', component: ImportView },
+    { path: '/ahorro', name: 'ahorro', component: AhorroView },
   ],
 })
 

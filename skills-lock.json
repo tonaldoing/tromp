@@ -6,6 +6,12 @@
       "sourceType": "github",
       "skillPath": ".claude/skills/ui-ux-pro-max/SKILL.md",
       "computedHash": "cf5f99f7bcb0c03d8a51fe715cff5635a2b2fac59598be6220b59e572d5bd492"
+    },
+    "unslop-anything": {
+      "source": "erkamyaman/unslop-anything",
+      "sourceType": "github",
+      "skillPath": "skills/unslop-anything/SKILL.md",
+      "commit": "18a2c77d97dba39d8ff48d55d2cde785162a903d"
     }
   }
 }

@@ -6,6 +6,7 @@ import { useUiStore } from '../stores/ui'
 import { storeToRefs } from 'pinia'
 import { getIcono } from '../utils/icons'
 import { formatearMontoInput, limpiarMontoInput } from '../utils/formato'
+import { celebrar } from '../utils/celebrar'
 import {
   ArrowLeft,
   ArrowDownLeft,
@@ -32,6 +33,7 @@ const cuotas = ref(1)
 const guardando = ref(false)
 const fechaPersonalizada = ref<Date | null>(null)
 const usarInputManual = ref(false)
+const usd = ref('')
 
 // Computed
 const esIngreso = computed(() => tipo.value === 'ingreso')
@@ -39,6 +41,22 @@ const esIngreso = computed(() => tipo.value === 'ingreso')
 const categoriasActivas = computed(() =>
   esIngreso.value ? categoriasIngreso.value : categoriasGasto.value,
 )
+
+const esCategoriaAhorro = computed(
+  () =>
+    !esIngreso.value && !!categoriasGasto.value.find((c) => c.nombre === categoria.value)?.ahorro,
+)
+
+const onInputUsd = (event: Event) => {
+  const input = event.target as HTMLInputElement
+  const cleaned = limpiarMontoInput(input.value)
+  if (cleaned === null) {
+    input.value = formatearMontoInput(usd.value)
+    return
+  }
+  usd.value = cleaned
+  input.value = formatearMontoInput(cleaned)
+}
 
 const valorCuota = computed(() =>
   monto.value && cuotas.value > 1 ? (Number(monto.value) / cuotas.value).toFixed(2) : null,
@@ -205,9 +223,14 @@ const guardar = async () => {
       descripcion.value,
       catFinal,
       tipo.value,
-      esIngreso.value ? 1 : cuotas.value,
+      esIngreso.value || esCategoriaAhorro.value ? 1 : cuotas.value,
       fechaPersonalizada.value || undefined,
+      { usd: esCategoriaAhorro.value ? Number(usd.value) || undefined : undefined },
     )
+    if (esCategoriaAhorro.value) {
+      celebrar()
+      ui.toast('Ahorro registrado. Bien ahí.', 'exito')
+    }
     router.push('/')
   } catch (error) {
     console.error('Error guardando movimiento:', error)
@@ -416,9 +439,36 @@ const guardar = async () => {
         </div>
       </div>
 
+      <!-- USD comprados (solo categoría de ahorro) -->
+      <div
+        v-if="esCategoriaAhorro"
+        class="bg-white dark:bg-slate-800 p-4 rounded-3xl border border-emerald-200 dark:border-emerald-900/60"
+      >
+        <label
+          for="add-usd"
+          class="block text-sm font-semibold text-positivo dark:text-emerald-400 mb-1"
+          >Dólares que compraste con esto (opcional)</label
+        >
+        <div class="flex items-center gap-2">
+          <span class="font-bold text-gray-500 dark:text-slate-400">USD</span>
+          <input
+            id="add-usd"
+            :value="formatearMontoInput(usd)"
+            @input="onInputUsd"
+            type="text"
+            inputmode="decimal"
+            placeholder="0"
+            class="w-full text-2xl font-black text-gray-900 dark:text-slate-100 outline-none bg-transparent placeholder-gray-300 dark:placeholder-slate-600"
+          />
+        </div>
+        <p class="text-xs text-gray-500 dark:text-slate-400 mt-1">
+          Se suma a tu fondo y a "Este mes separaste".
+        </p>
+      </div>
+
       <!-- Cuotas (solo gastos) -->
       <div
-        v-if="!esIngreso"
+        v-if="!esIngreso && !esCategoriaAhorro"
         class="bg-white dark:bg-slate-800 p-4 rounded-3xl border border-gray-100 dark:border-slate-700 shadow-sm"
       >
         <label

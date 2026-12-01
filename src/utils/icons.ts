@@ -40,6 +40,7 @@ import {
   Laptop,
   Tag,
   PlusCircle,
+  PiggyBank,
 } from 'lucide-vue-next'
 
 import type { Component } from 'vue'
@@ -90,6 +91,9 @@ export const ICONOS_DISPONIBLES: Record<string, Component> = {
   cash: Banknote,
   wallet: Wallet,
   qr: QrCode,
+
+  // Ahorro
+  'piggy-bank': PiggyBank,
 }
 
 // Función helper para obtener el icono
