@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useGastosStore, type Gasto } from '../stores/gastos'
+import { useGastosStore, type Gasto, type EstadoMovimiento } from '../stores/gastos'
 import { useUiStore } from '../stores/ui'
 import { storeToRefs } from 'pinia'
 import { getIcono } from '../utils/icons'
@@ -27,6 +27,8 @@ const monto = ref('')
 const descripcion = ref('')
 const categoria = ref('')
 const tipo = ref<'gasto' | 'ingreso'>('gasto')
+const estado = ref<EstadoMovimiento>('efectivo')
+const usd = ref('')
 const guardando = ref(false)
 
 const gastoId = route.params.id as string
@@ -39,6 +41,22 @@ const esIngreso = computed(() => tipo.value === 'ingreso')
 const esCuota = computed(
   () => !!gastoOriginal.value?.totalCuotas && gastoOriginal.value.totalCuotas > 1,
 )
+
+const esCategoriaAhorro = computed(
+  () =>
+    !esIngreso.value && !!categoriasGasto.value.find((c) => c.nombre === categoria.value)?.ahorro,
+)
+
+const onInputUsd = (event: Event) => {
+  const input = event.target as HTMLInputElement
+  const cleaned = limpiarMontoInput(input.value)
+  if (cleaned === null) {
+    input.value = formatearMontoInput(usd.value)
+    return
+  }
+  usd.value = cleaned
+  input.value = formatearMontoInput(cleaned)
+}
 
 const categoriasActivas = computed(() =>
   esIngreso.value ? categoriasIngreso.value : categoriasGasto.value,
@@ -53,6 +71,8 @@ onMounted(() => {
     categoria.value = gasto.categoria
     tipo.value = gasto.tipo || 'gasto'
     fechaEditada.value = new Date(gasto.fecha)
+    estado.value = gasto.estado || 'efectivo'
+    usd.value = gasto.usd ? String(gasto.usd) : ''
   } else {
     router.push('/')
   }
@@ -115,6 +135,16 @@ const actualizar = async () => {
     descripcion: descripcion.value,
     categoria: categoria.value,
     tipo: tipo.value,
+    estado: estado.value,
+    usd: esCategoriaAhorro.value ? Number(usd.value) || 0 : 0,
+  }
+  // Al pasar a efectivo un previsto de otro mes, se registra cuándo se pagó
+  if (
+    estado.value === 'efectivo' &&
+    gastoOriginal.value?.estado === 'previsto' &&
+    !gastoOriginal.value.fechaPago
+  ) {
+    cambios.fechaPago = new Date()
   }
   if (fechaCambio.value && fechaEditada.value) {
     cambios.fecha = fechaEditada.value
@@ -231,17 +261,40 @@ const eliminar = async () => {
         </button>
       </div>
 
+      <!-- Estado -->
+      <fieldset>
+        <legend class="sr-only">Estado del movimiento</legend>
+        <div
+          class="bg-white dark:bg-slate-800 p-1 rounded-2xl flex border border-gray-100 dark:border-slate-700"
+        >
+          <label
+            class="flex-1 text-center py-2.5 rounded-xl text-sm font-bold cursor-pointer has-[:checked]:bg-gray-900 has-[:checked]:text-white dark:has-[:checked]:bg-slate-100 dark:has-[:checked]:text-slate-900 text-gray-600 dark:text-slate-300"
+          >
+            <input v-model="estado" type="radio" value="previsto" class="sr-only" />
+            Previsto
+          </label>
+          <label
+            class="flex-1 text-center py-2.5 rounded-xl text-sm font-bold cursor-pointer has-[:checked]:bg-gray-900 has-[:checked]:text-white dark:has-[:checked]:bg-slate-100 dark:has-[:checked]:text-slate-900 text-gray-600 dark:text-slate-300"
+          >
+            <input v-model="estado" type="radio" value="efectivo" class="sr-only" />
+            {{ esIngreso ? 'Cobrado' : 'Pagado' }}
+          </label>
+        </div>
+      </fieldset>
+
       <!-- Monto -->
       <div
         class="bg-white dark:bg-slate-800 p-4 rounded-3xl border border-gray-100 dark:border-slate-700 shadow-sm"
       >
         <label
+          for="edit-monto"
           class="block text-xs font-bold text-gray-500 dark:text-slate-400 uppercase tracking-wide mb-1"
           >Monto</label
         >
         <div class="relative flex items-center">
           <span class="text-2xl font-bold text-gray-500 dark:text-slate-400 mr-1">$</span>
           <input
+            id="edit-monto"
             :value="formatearMontoInput(monto)"
             @input="onInputMonto"
             type="text"
@@ -257,9 +310,11 @@ const eliminar = async () => {
       >
         <label
           class="block text-xs font-bold text-gray-500 dark:text-slate-400 uppercase tracking-wide mb-2"
+          for="edit-descripcion"
           >Descripción</label
         >
         <input
+          id="edit-descripcion"
           v-model="descripcion"
           type="text"
           class="w-full text-lg font-bold text-gray-800 dark:text-slate-200 outline-none"
@@ -276,6 +331,7 @@ const eliminar = async () => {
           <Calendar :size="14" /> Fecha
         </label>
         <input
+          aria-label="Fecha"
           v-model="fechaNativaInput"
           type="date"
           class="w-full text-lg font-bold text-gray-800 dark:text-slate-200 outline-none"
@@ -316,6 +372,32 @@ const eliminar = async () => {
         </div>
         <p v-if="!categoria" class="text-xs text-gray-500 dark:text-slate-400 font-medium mt-2">
           Elegí una categoría para poder guardar
+        </p>
+      </div>
+
+      <!-- USD comprados (solo categoría de ahorro) -->
+      <div
+        v-if="esCategoriaAhorro"
+        class="bg-white dark:bg-slate-800 p-4 rounded-3xl border border-emerald-200 dark:border-emerald-900/60"
+      >
+        <label
+          for="edit-usd"
+          class="block text-sm font-semibold text-positivo dark:text-emerald-400 mb-1"
+          >Dólares que compraste con esto</label
+        >
+        <div class="flex items-center gap-2">
+          <span class="font-bold text-gray-500 dark:text-slate-400">USD</span>
+          <input
+            id="edit-usd"
+            :value="formatearMontoInput(usd)"
+            @input="onInputUsd"
+            type="text"
+            inputmode="decimal"
+            class="w-full text-2xl font-black text-gray-900 dark:text-slate-100 outline-none bg-transparent"
+          />
+        </div>
+        <p class="text-xs text-gray-500 dark:text-slate-400 mt-1">
+          Suma al fondo cuando está pagado.
         </p>
       </div>
 

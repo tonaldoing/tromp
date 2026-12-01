@@ -20,8 +20,13 @@ import {
 const store = useGastosStore()
 const ui = useUiStore()
 const router = useRouter()
-const { presupuestos, categoriasGasto, presupuestoConfigurado, fechaVisual, cargando } =
-  storeToRefs(store)
+const {
+  presupuestos,
+  categoriasConsumo: categoriasGasto,
+  presupuestoConfigurado,
+  fechaVisual,
+  cargando,
+} = storeToRefs(store)
 
 const valoresLocales = ref<Record<string, number>>({})
 const guardando = ref(false)

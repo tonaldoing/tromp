@@ -85,8 +85,19 @@ const handleLogin = async () => {
     </div>
 
     <p class="mt-8 text-xs text-gray-400">
-      Solo usuarios autorizados. <br />
-      Si no tienes cuenta, se creará una nueva.
+      Entrás con tu cuenta de Google. Si es la primera vez, se crea tu espacio.<br />
+      Tus movimientos los ves solo vos.
+    </p>
+
+    <p class="mt-10 text-xs text-gray-500">
+      Hecho por
+      <a
+        href="https://feelolab.com"
+        target="_blank"
+        rel="noopener"
+        class="text-gray-300 underline underline-offset-2 hover:text-white"
+        >Feelolab</a
+      >
     </p>
   </div>
 </template>

@@ -63,6 +63,10 @@ const categoriaDefectoFinal = computed(
   () => categoriaDefecto.value || categoriasActivas.value[0]?.nombre || 'Varios',
 )
 
+// Lo importado suele ser una previsión: entra como "previsto" y se
+// confirma con ✓ desde Home. Si es un extracto, ya está pagado.
+const yaPagados = ref(false)
+
 const texto = ref('')
 const importando = ref(false)
 const importados = ref(0)
@@ -95,6 +99,7 @@ const importar = async () => {
           tipo.value,
           esIngreso.value ? 1 : l.cuotas || 1,
           mesDestino.value,
+          { estado: yaPagados.value ? 'efectivo' : 'previsto' },
         ),
       ),
     )
@@ -236,16 +241,48 @@ const importarMas = () => {
         </button>
       </div>
 
+      <!-- Estado: previsto o ya pagado -->
+      <fieldset class="mb-4">
+        <legend class="text-sm font-semibold text-gray-700 dark:text-slate-300 mb-2">
+          ¿Ya {{ esIngreso ? 'los cobraste' : 'los pagaste' }}?
+        </legend>
+        <div
+          class="bg-white dark:bg-slate-800 p-1 rounded-2xl flex border border-gray-100 dark:border-slate-700"
+        >
+          <label
+            class="flex-1 text-center py-2.5 rounded-xl text-sm font-bold cursor-pointer has-[:checked]:bg-gray-900 has-[:checked]:text-white dark:has-[:checked]:bg-slate-100 dark:has-[:checked]:text-slate-900 text-gray-600 dark:text-slate-300"
+          >
+            <input v-model="yaPagados" type="radio" :value="false" class="sr-only" />
+            No, son previstos
+          </label>
+          <label
+            class="flex-1 text-center py-2.5 rounded-xl text-sm font-bold cursor-pointer has-[:checked]:bg-gray-900 has-[:checked]:text-white dark:has-[:checked]:bg-slate-100 dark:has-[:checked]:text-slate-900 text-gray-600 dark:text-slate-300"
+          >
+            <input v-model="yaPagados" type="radio" :value="true" class="sr-only" />
+            Sí, ya {{ esIngreso ? 'cobrados' : 'pagados' }}
+          </label>
+        </div>
+        <p class="text-xs text-gray-500 dark:text-slate-400 mt-2 px-1">
+          {{
+            yaPagados
+              ? 'Cuentan en el saldo y en lo real del mes.'
+              : 'Aparecen en "Por pagar" y los confirmás con ✓ cuando pasen.'
+          }}
+        </p>
+      </fieldset>
+
       <!-- Textarea -->
       <div
         class="bg-white dark:bg-slate-800 p-4 rounded-3xl border border-gray-100 dark:border-slate-700 shadow-sm mb-4 focus-within:ring-2 focus-within:ring-primario/5"
       >
         <label
+          for="texto-importar"
           class="flex items-center gap-1 text-xs font-bold text-gray-500 dark:text-slate-400 uppercase tracking-wide mb-2"
         >
           <ClipboardPaste :size="14" /> Un {{ esIngreso ? 'ingreso' : 'gasto' }} por línea
         </label>
         <textarea
+          id="texto-importar"
           v-model="texto"
           rows="7"
           :placeholder="

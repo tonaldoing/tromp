@@ -2,6 +2,8 @@
   "name": "trompocostos",
   "version": "0.0.0",
   "private": true,
+  "description": "Trompocostos: finanzas personales simples, de Feelolab",
+  "author": "Feelolab (https://feelolab.com)",
   "type": "module",
   "engines": {
     "node": "^20.19.0 || >=22.12.0"

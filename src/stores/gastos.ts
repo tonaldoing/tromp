@@ -13,6 +13,8 @@ import {
   deleteDoc,
   deleteField,
   getDoc,
+  writeBatch,
+  updateDoc,
   type Unsubscribe,
 } from 'firebase/firestore'
 
@@ -22,7 +24,14 @@ export interface Categoria {
   nombre: string
   icono: string
   tipo: 'gasto' | 'ingreso'
+  // Categoría "de ahorro": sus movimientos no cuentan como gasto,
+  // se muestran aparte y en verde
+  ahorro?: boolean
 }
+
+// previsto: cargado pero todavía no pagado/cobrado (ej: lo importado).
+// efectivo: ya pasó de verdad. Sin estado = efectivo (datos viejos).
+export type EstadoMovimiento = 'previsto' | 'efectivo'
 
 export interface Gasto {
   id: string
@@ -33,7 +42,29 @@ export interface Gasto {
   tipo: 'gasto' | 'ingreso'
   cuotaActual?: number
   totalCuotas?: number
+  estado?: EstadoMovimiento
+  // Cuándo se pagó de verdad, si fue en otro mes que el previsto
+  fechaPago?: Date
+  // Dólares comprados con un movimiento de ahorro
+  usd?: number
 }
+
+export interface ExtraMovimiento {
+  estado?: EstadoMovimiento
+  usd?: number
+  fechaPago?: Date
+}
+
+// Fondo de ahorro en USD: igual que el saldo, se ancla a una fecha
+// y se le suman los ahorros confirmados posteriores
+export interface AhorroConfig {
+  fondoUsd: number
+  fecha: Date
+  metaUsd: number
+  metaMensualUsd: number
+}
+
+export const esEfectivo = (g: Gasto) => g.estado !== 'previsto'
 
 // Borrador del formulario de AddView, para no perder lo tipeado
 // al navegar a otra pantalla (ej: crear una categoría en el medio)
@@ -55,9 +86,17 @@ export interface SaldoAncla {
 export const useGastosStore = defineStore('gastos', () => {
   // --- ESTADO ---
   const gastos = ref<Gasto[]>([])
-  const presupuestos = ref<Record<string, number>>({})
+  const presupuestosPorMes = ref<Record<string, Record<string, number>>>({})
   const categorias = ref<Categoria[]>([])
   const saldoAncla = ref<SaldoAncla | null>(null)
+  const ahorroConfig = ref<AhorroConfig | null>(null)
+  // Promedio mensual "de antes" por categoría, para comparar los recortes
+  const promedios = ref<Record<string, number>>({})
+  const promediosEtiqueta = ref('')
+  // Qué se hizo con el sobrante de topes de cada mes cerrado
+  const cierres = ref<Record<string, 'ahorrado' | 'descartado'>>({})
+  const migracionPrevistosHecha = ref(false)
+  const configCargada = ref(false)
 
   const fechaVisual = ref(new Date())
   const cargando = ref(false)
@@ -110,11 +149,15 @@ export const useGastosStore = defineStore('gastos', () => {
       onSnapshot(
         q,
         (snap) => {
-          gastos.value = snap.docs.map((d) => ({
-            id: d.id,
-            ...d.data(),
-            fecha: d.data().fecha.toDate(),
-          })) as Gasto[]
+          gastos.value = snap.docs.map((d) => {
+            const data = d.data()
+            return {
+              id: d.id,
+              ...data,
+              fecha: data.fecha.toDate(),
+              fechaPago: data.fechaPago ? data.fechaPago.toDate() : undefined,
+            }
+          }) as Gasto[]
           cargando.value = false
         },
         (error) => {
@@ -142,7 +185,21 @@ export const useGastosStore = defineStore('gastos', () => {
             saldoAncla.value = d.saldoAncla?.fecha
               ? { saldo: d.saldoAncla.saldo as number, fecha: d.saldoAncla.fecha.toDate() }
               : null
+
+            ahorroConfig.value = d.ahorro?.fecha
+              ? {
+                  fondoUsd: Number(d.ahorro.fondoUsd) || 0,
+                  fecha: d.ahorro.fecha.toDate(),
+                  metaUsd: Number(d.ahorro.metaUsd) || 0,
+                  metaMensualUsd: Number(d.ahorro.metaMensualUsd) || 0,
+                }
+              : null
+            promedios.value = (d.promedios || {}) as Record<string, number>
+            promediosEtiqueta.value = (d.promediosEtiqueta || '') as string
+            cierres.value = (d.cierres || {}) as Record<string, 'ahorrado' | 'descartado'>
+            migracionPrevistosHecha.value = !!d.migracionPrevistos
           }
+          configCargada.value = true
         },
         (error) => {
           console.error('Error escuchando configuración:', error)
@@ -150,51 +207,42 @@ export const useGastosStore = defineStore('gastos', () => {
       ),
     )
 
-    // C. Presupuestos del mes actual
-    subscribirseAPresupuestos()
-  }
-
-  // --- PRESUPUESTOS SUBSCRIPTION ---
-  let presupuestosUnsub: Unsubscribe | null = null
-
-  const subscribirseAPresupuestos = () => {
-    const uid = auth.currentUser?.uid
-    if (!uid) return
-
-    // Cancelar y descartar la suscripción del mes anterior
-    if (presupuestosUnsub) {
-      presupuestosUnsub()
-      unsubscribes = unsubscribes.filter((u) => u !== presupuestosUnsub)
-    }
-
-    const presuRef = doc(db, `users/${uid}/presupuestos/${mesKeyDe(fechaVisual.value)}`)
-
-    presupuestosUnsub = onSnapshot(
-      presuRef,
-      (snap) => {
-        if (snap.exists()) {
-          presupuestos.value = snap.data() as Record<string, number>
-        } else {
-          presupuestos.value = {}
-        }
-      },
-      (error) => {
-        console.error('Error escuchando presupuestos:', error)
-      },
+    // C. Presupuestos: toda la colección (un doc por mes), para poder
+    // calcular rachas y sobrantes de meses anteriores
+    unsubscribes.push(
+      onSnapshot(
+        collection(db, `users/${uid}/presupuestos`),
+        (snap) => {
+          const porMes: Record<string, Record<string, number>> = {}
+          snap.docs.forEach((d) => {
+            porMes[d.id] = d.data() as Record<string, number>
+          })
+          presupuestosPorMes.value = porMes
+        },
+        (error) => {
+          console.error('Error escuchando presupuestos:', error)
+        },
+      ),
     )
-
-    unsubscribes.push(presupuestosUnsub)
   }
+
+  // Topes del mes visible
+  const presupuestos = computed(() => presupuestosPorMes.value[mesKeyDe(fechaVisual.value)] || {})
 
   // --- LIMPIAR DATOS ---
   const limpiarDatos = () => {
     gastos.value = []
     categorias.value = []
-    presupuestos.value = {}
+    presupuestosPorMes.value = {}
     saldoAncla.value = null
+    ahorroConfig.value = null
+    promedios.value = {}
+    promediosEtiqueta.value = ''
+    cierres.value = {}
+    migracionPrevistosHecha.value = false
+    configCargada.value = false
     unsubscribes.forEach((u) => u())
     unsubscribes = []
-    presupuestosUnsub = null
   }
 
   // ===========================================
@@ -202,6 +250,23 @@ export const useGastosStore = defineStore('gastos', () => {
   // ===========================================
 
   const categoriasGasto = computed(() => categorias.value.filter((c) => c.tipo === 'gasto'))
+  // Categorías de gasto que son gasto de verdad (sin las de ahorro)
+  const categoriasConsumo = computed(() => categoriasGasto.value.filter((c) => !c.ahorro))
+  const nombresAhorro = computed(
+    () => new Set(categoriasGasto.value.filter((c) => c.ahorro).map((c) => c.nombre)),
+  )
+  const esAhorro = (g: Gasto) => g.tipo === 'gasto' && nombresAhorro.value.has(g.categoria)
+
+  // Marca una única categoría de gasto como "de ahorro" (o ninguna con '')
+  const definirCategoriaAhorro = async (nombre: string) => {
+    const listaNueva = categorias.value.map((c) => {
+      if (c.tipo !== 'gasto') return c
+      const resto = { ...c }
+      delete resto.ahorro
+      return c.nombre === nombre ? { ...resto, ahorro: true } : resto
+    })
+    await setDoc(getConfigRef(), { categorias: listaNueva }, { merge: true })
+  }
   const categoriasIngreso = computed(() => categorias.value.filter((c) => c.tipo === 'ingreso'))
 
   const agregarCategoria = async (categoria: Categoria) => {
@@ -275,10 +340,12 @@ export const useGastosStore = defineStore('gastos', () => {
     tipo: 'gasto' | 'ingreso',
     cuotas: number = 1,
     fechaCustom?: Date,
+    extra: ExtraMovimiento = {},
   ) => {
     const uid = getUid()
     const colRef = collection(db, `users/${uid}/gastos`)
     const fechaBase = fechaCustom || fechaVisual.value
+    const estado: EstadoMovimiento = extra.estado || 'efectivo'
 
     if (cuotas <= 1 || tipo === 'ingreso') {
       await addDoc(colRef, {
@@ -286,7 +353,10 @@ export const useGastosStore = defineStore('gastos', () => {
         descripcion,
         categoria,
         tipo,
+        estado,
         fecha: Timestamp.fromDate(fechaBase),
+        ...(extra.usd ? { usd: extra.usd } : {}),
+        ...(extra.fechaPago ? { fechaPago: Timestamp.fromDate(extra.fechaPago) } : {}),
       })
       return
     }
@@ -307,6 +377,8 @@ export const useGastosStore = defineStore('gastos', () => {
           categoria,
           tipo: 'gasto',
           fecha: Timestamp.fromDate(fechaCuota),
+          // Las cuotas que vienen todavía no se pagaron
+          estado: i === 0 ? estado : 'previsto',
           cuotaActual: i + 1,
           totalCuotas: cuotas,
         }),
@@ -318,10 +390,16 @@ export const useGastosStore = defineStore('gastos', () => {
 
   const editarGasto = async (id: string, data: Partial<Gasto>) => {
     const uid = getUid()
-    const { fecha, ...resto } = data
+    const { fecha, fechaPago, ...resto } = data
     const dataToSave: Record<string, unknown> = { ...resto }
     if (fecha instanceof Date) {
       dataToSave.fecha = Timestamp.fromDate(fecha)
+    }
+    if (fechaPago instanceof Date) {
+      dataToSave.fechaPago = Timestamp.fromDate(fechaPago)
+    }
+    if ('usd' in data && !data.usd) {
+      dataToSave.usd = deleteField()
     }
     await setDoc(doc(db, `users/${uid}/gastos`, id), dataToSave, { merge: true })
   }
@@ -333,18 +411,64 @@ export const useGastosStore = defineStore('gastos', () => {
 
   const getGasto = (id: string) => gastos.value.find((g) => g.id === id)
 
+  // Marca un previsto como efectivo. Si es del mes en curso pasa a la fecha
+  // de hoy; si es de otro mes conserva su mes y guarda aparte cuándo se pagó
+  // (así no se desarman los totales de ese mes, pero el saldo lo cuenta hoy).
+  const confirmarMovimiento = async (id: string, montoReal?: number) => {
+    const g = getGasto(id)
+    if (!g) return
+    const ahora = new Date()
+    const cambios: Partial<Gasto> = { estado: 'efectivo' }
+    if (montoReal !== undefined && montoReal > 0) cambios.monto = montoReal
+    if (mesKeyDe(g.fecha) === mesKeyDe(ahora)) cambios.fecha = ahora
+    else cambios.fechaPago = ahora
+    await editarGasto(id, cambios)
+  }
+
+  // --- Migración única: lo importado antes de existir los estados ---
+  // La importación guardaba todo el día 1 a las 12:00:00 en punto; la carga
+  // manual usa la hora real. Solo miramos del mes en curso en adelante.
+  const candidatosMigracion = computed(() => {
+    const hoy = new Date()
+    const inicioMes = new Date(hoy.getFullYear(), hoy.getMonth(), 1)
+    return gastos.value.filter(
+      (g) =>
+        !g.estado &&
+        g.fecha >= inicioMes &&
+        g.fecha.getDate() === 1 &&
+        g.fecha.getHours() === 12 &&
+        g.fecha.getMinutes() === 0 &&
+        g.fecha.getSeconds() === 0 &&
+        g.fecha.getMilliseconds() === 0,
+    )
+  })
+
+  const migrarImportadosAPrevistos = async (marcar: boolean) => {
+    const uid = getUid()
+    if (marcar) {
+      const ids = candidatosMigracion.value.map((g) => g.id)
+      for (let i = 0; i < ids.length; i += 400) {
+        const batch = writeBatch(db)
+        ids.slice(i, i + 400).forEach((id) => {
+          batch.update(doc(db, `users/${uid}/gastos`, id), { estado: 'previsto' })
+        })
+        await batch.commit()
+      }
+    }
+    await setDoc(getConfigRef(), { migracionPrevistos: true }, { merge: true })
+    return marcar ? candidatosMigracion.value.length : 0
+  }
+
   // ===========================================
   // NAVEGACIÓN Y UTILIDADES
   // ===========================================
 
   const cambiarMes = (delta: number) => {
     fechaVisual.value = sumarMeses(fechaVisual.value, delta)
-    subscribirseAPresupuestos()
   }
 
   const irAMes = (fecha: Date) => {
     fechaVisual.value = new Date(fecha)
-    subscribirseAPresupuestos()
   }
 
   const guardarBorrador = (data: BorradorMovimiento) => {
@@ -374,13 +498,17 @@ export const useGastosStore = defineStore('gastos', () => {
     )
   }
 
-  // Saldo proyectado: ancla + neto de los movimientos posteriores a la
-  // calibración (los futuros, como una previsión, no cuentan hasta su fecha)
+  // Saldo: ancla + neto de los movimientos EFECTIVOS posteriores a la
+  // calibración. Los previstos no lo mueven hasta que se confirman.
   const saldoEstimado = computed(() => {
     if (!saldoAncla.value) return null
     const ahora = new Date()
     const neto = gastos.value
-      .filter((g) => g.fecha > saldoAncla.value!.fecha && g.fecha <= ahora)
+      .filter((g) => {
+        if (!esEfectivo(g)) return false
+        const cuando = g.fechaPago || g.fecha
+        return cuando > saldoAncla.value!.fecha && cuando <= ahora
+      })
       .reduce((sum, g) => sum + (g.tipo === 'ingreso' ? g.monto : -g.monto), 0)
     return saldoAncla.value.saldo + neto
   })
@@ -389,22 +517,58 @@ export const useGastosStore = defineStore('gastos', () => {
   // COMPUTED / GETTERS
   // ===========================================
 
-  const movimientosDelMes = computed(() =>
-    gastos.value.filter(
+  const delMes = (lista: Gasto[], fecha: Date) =>
+    lista.filter(
       (g) =>
-        g.fecha.getMonth() === fechaVisual.value.getMonth() &&
-        g.fecha.getFullYear() === fechaVisual.value.getFullYear(),
-    ),
-  )
+        g.fecha.getMonth() === fecha.getMonth() && g.fecha.getFullYear() === fecha.getFullYear(),
+    )
 
-  const gastosDelMes = computed(() => movimientosDelMes.value.filter((g) => g.tipo === 'gasto'))
+  const movimientosDelMes = computed(() => delMes(gastos.value, fechaVisual.value))
+
+  // gastosDelMes: consumo (sin ahorro), previstos incluidos = proyectado
+  const gastosDelMes = computed(() =>
+    movimientosDelMes.value.filter((g) => g.tipo === 'gasto' && !esAhorro(g)),
+  )
   const ingresosDelMes = computed(() => movimientosDelMes.value.filter((g) => g.tipo === 'ingreso'))
+  const ahorrosDelMes = computed(() => movimientosDelMes.value.filter((g) => esAhorro(g)))
 
-  const totalGastosDelMes = computed(() => gastosDelMes.value.reduce((sum, g) => sum + g.monto, 0))
-  const totalIngresosDelMes = computed(() =>
-    ingresosDelMes.value.reduce((sum, g) => sum + g.monto, 0),
+  const suma = (lista: Gasto[]) => lista.reduce((sum, g) => sum + g.monto, 0)
+  const sumaEfectiva = (lista: Gasto[]) => suma(lista.filter(esEfectivo))
+
+  const totalGastosDelMes = computed(() => suma(gastosDelMes.value))
+  const totalIngresosDelMes = computed(() => suma(ingresosDelMes.value))
+  const totalAhorroDelMes = computed(() => suma(ahorrosDelMes.value))
+
+  // Real: solo lo efectivo. Proyectado: todo lo cargado del mes.
+  const resumenMes = computed(() => {
+    const real = {
+      ingresos: sumaEfectiva(ingresosDelMes.value),
+      gastos: sumaEfectiva(gastosDelMes.value),
+      ahorro: sumaEfectiva(ahorrosDelMes.value),
+    }
+    const proyectado = {
+      ingresos: totalIngresosDelMes.value,
+      gastos: totalGastosDelMes.value,
+      ahorro: totalAhorroDelMes.value,
+    }
+    return {
+      real: { ...real, libre: real.ingresos - real.gastos - real.ahorro },
+      proyectado: {
+        ...proyectado,
+        libre: proyectado.ingresos - proyectado.gastos - proyectado.ahorro,
+      },
+    }
+  })
+
+  // Ingresos − Gastos − Ahorro (proyectado), para compatibilidad
+  const balanceDelMes = computed(() => resumenMes.value.proyectado.libre)
+
+  // Previstos del mes visible, por fecha: "Por pagar / Por cobrar"
+  const pendientesDelMes = computed(() =>
+    movimientosDelMes.value
+      .filter((g) => !esEfectivo(g))
+      .sort((a, b) => a.fecha.getTime() - b.fecha.getTime()),
   )
-  const balanceDelMes = computed(() => totalIngresosDelMes.value - totalGastosDelMes.value)
 
   const gastosPorCategoria = computed(() => {
     const agrupados: Record<string, { total: number; items: Gasto[] }> = {}
@@ -423,37 +587,186 @@ export const useGastosStore = defineStore('gastos', () => {
     return agrupados
   })
 
-  const estadoPresupuesto = computed(() => {
-    const estado: Record<
-      string,
-      {
-        gastado: number
-        total: number
-        porcentaje: number
-        restante: number
-        excedido: boolean
-      }
-    > = {}
+  interface EstadoTope {
+    gastado: number
+    pagado: number
+    previsto: number
+    total: number
+    porcentaje: number
+    porcentajePagado: number
+    porcentajePrevisto: number
+    restante: number
+    excedido: boolean
+  }
 
-    categoriasGasto.value.forEach((cat) => {
-      const gastado = gastosDelMes.value
-        .filter((g) => g.categoria === cat.nombre)
-        .reduce((sum, g) => sum + g.monto, 0)
+  const calcularEstadoTopes = (fecha: Date, topes: Record<string, number>) => {
+    const estado: Record<string, EstadoTope> = {}
+    const gastosMes = delMes(gastos.value, fecha).filter((g) => g.tipo === 'gasto')
 
-      const total = presupuestos.value[cat.nombre] || 0
+    categoriasConsumo.value.forEach((cat) => {
+      const deCat = gastosMes.filter((g) => g.categoria === cat.nombre)
+      const pagado = sumaEfectiva(deCat)
+      const gastado = suma(deCat)
+      const previsto = gastado - pagado
+
+      const total = topes[cat.nombre] || 0
       const porcentaje = total > 0 ? (gastado / total) * 100 : 0
+      const porcentajePagado = total > 0 ? Math.min((pagado / total) * 100, 100) : 0
 
       estado[cat.nombre] = {
         gastado,
+        pagado,
+        previsto,
         total,
         porcentaje: Math.min(porcentaje, 100),
+        porcentajePagado,
+        porcentajePrevisto: Math.max(Math.min(porcentaje, 100) - porcentajePagado, 0),
         restante: total - gastado,
         excedido: gastado > total && total > 0,
       }
     })
 
     return estado
+  }
+
+  const estadoPresupuesto = computed(() =>
+    calcularEstadoTopes(fechaVisual.value, presupuestos.value),
+  )
+
+  // ===========================================
+  // AHORRO
+  // ===========================================
+
+  const ahorrosEfectivos = computed(() => gastos.value.filter((g) => esAhorro(g) && esEfectivo(g)))
+
+  // USD separados en el mes visible (solo lo confirmado)
+  const ahorroUsdDelMes = computed(() =>
+    ahorrosDelMes.value.filter(esEfectivo).reduce((s, g) => s + (g.usd || 0), 0),
+  )
+
+  // Fondo total: el valor de partida + lo ahorrado después de esa fecha
+  const fondoTotalUsd = computed(() => {
+    if (!ahorroConfig.value) return null
+    const desde = ahorroConfig.value.fecha
+    const sumado = ahorrosEfectivos.value
+      .filter((g) => (g.fechaPago || g.fecha) > desde)
+      .reduce((s, g) => s + (g.usd || 0), 0)
+    return ahorroConfig.value.fondoUsd + sumado
   })
+
+  // Ritmo de ahorro para estimar cuándo se llega a la meta: la meta mensual
+  // si está definida; si no, el promedio de los últimos 3 meses
+  const fechaEstimadaMeta = computed(() => {
+    const cfg = ahorroConfig.value
+    const total = fondoTotalUsd.value
+    if (!cfg || total === null || cfg.metaUsd <= 0) return null
+    if (total >= cfg.metaUsd) return new Date()
+    let ritmo = cfg.metaMensualUsd
+    if (ritmo <= 0) {
+      const hoy = new Date()
+      let s = 0
+      for (let i = 1; i <= 3; i++) {
+        const f = sumarMeses(hoy, -i)
+        s += delMes(ahorrosEfectivos.value, f).reduce((a, g) => a + (g.usd || 0), 0)
+      }
+      ritmo = s / 3
+    }
+    if (ritmo <= 0) return null
+    const meses = Math.ceil((cfg.metaUsd - total) / ritmo)
+    return sumarMeses(new Date(), meses)
+  })
+
+  const guardarAhorroConfig = async (cfg: Omit<AhorroConfig, 'fecha'>, reanclar: boolean) => {
+    const fecha =
+      reanclar || !ahorroConfig.value
+        ? Timestamp.now()
+        : Timestamp.fromDate(ahorroConfig.value.fecha)
+    await setDoc(getConfigRef(), { ahorro: { ...cfg, fecha } }, { merge: true })
+  }
+
+  // --- Comparación con el promedio de antes ---
+  const guardarPromedios = async (valores: Record<string, number>, etiqueta: string) => {
+    // updateDoc reemplaza el mapa entero (merge no dejaría borrar claves)
+    await updateDoc(getConfigRef(), { promedios: valores, promediosEtiqueta: etiqueta })
+  }
+
+  // Promedio por categoría de los N meses completos que terminan en `hasta`
+  const calcularPromediosDesdeDatos = (hasta: Date, meses = 3) => {
+    const res: Record<string, number> = {}
+    const lista: Date[] = []
+    for (let i = meses - 1; i >= 0; i--) lista.push(sumarMeses(hasta, -i))
+    categoriasConsumo.value.forEach((cat) => {
+      const total = lista.reduce(
+        (s, f) =>
+          s +
+          delMes(gastos.value, f)
+            .filter((g) => g.tipo === 'gasto' && g.categoria === cat.nombre)
+            .reduce((a, g) => a + g.monto, 0),
+        0,
+      )
+      if (total > 0) res[cat.nombre] = Math.round(total / meses)
+    })
+    const fmt = (f: Date) =>
+      new Intl.DateTimeFormat('es-AR', { month: 'short' }).format(f).replace('.', '')
+    const etiqueta = `${fmt(lista[0]!)}–${fmt(lista[lista.length - 1]!)}`
+    return { valores: res, etiqueta }
+  }
+
+  // Categorías del mes visible que vienen por debajo de su promedio
+  const recortes = computed(() =>
+    categoriasConsumo.value
+      .map((cat) => {
+        const antes = promedios.value[cat.nombre] || 0
+        const ahora = gastosPorCategoria.value[cat.nombre]?.total || 0
+        return { categoria: cat.nombre, icono: cat.icono, antes, ahora, diferencia: antes - ahora }
+      })
+      .filter((r) => r.antes > 0 && r.diferencia > 0)
+      .sort((a, b) => b.diferencia - a.diferencia),
+  )
+
+  // --- Racha de meses cumpliendo topes ---
+  const mesCumplido = (fecha: Date): boolean | null => {
+    const topes = presupuestosPorMes.value[mesKeyDe(fecha)]
+    if (!topes || !Object.values(topes).some((v) => v > 0)) return null
+    const estado = calcularEstadoTopes(fecha, topes)
+    return !Object.values(estado).some((e) => e.excedido)
+  }
+
+  // Meses cerrados seguidos (hacia atrás desde el anterior al actual) sin
+  // pasarse de ningún tope. El mes en curso suma si todavía no se pasó.
+  const racha = computed(() => {
+    const hoy = new Date()
+    let n = 0
+    for (let i = 1; i <= 36; i++) {
+      if (mesCumplido(sumarMeses(hoy, -i)) !== true) break
+      n++
+    }
+    const actual = mesCumplido(hoy)
+    return { cerrados: n, enCurso: actual === true, cortada: actual === false }
+  })
+
+  // --- Sobrante de topes al cerrar el mes ---
+  // El mes visible está "cerrado" si ya terminó, o si faltan 3 días o menos
+  const mesVisibleCerrando = computed(() => {
+    const hoy = new Date()
+    const f = fechaVisual.value
+    if (mesKeyDe(f) < mesKeyDe(hoy)) return true
+    if (mesKeyDe(f) > mesKeyDe(hoy)) return false
+    const ultimo = new Date(hoy.getFullYear(), hoy.getMonth() + 1, 0).getDate()
+    return ultimo - hoy.getDate() <= 3
+  })
+
+  const sobranteDelMes = computed(() => {
+    const items = Object.entries(estadoPresupuesto.value)
+      .filter(([, e]) => e.total > 0 && e.restante > 0)
+      .map(([categoria, e]) => ({ categoria, monto: e.restante }))
+      .sort((a, b) => b.monto - a.monto)
+    return { total: items.reduce((s, i) => s + i.monto, 0), items }
+  })
+
+  const registrarCierre = async (fecha: Date, accion: 'ahorrado' | 'descartado') => {
+    await setDoc(getConfigRef(), { cierres: { [mesKeyDe(fecha)]: accion } }, { merge: true })
+  }
 
   const categoriaMasUsada = computed(() => {
     const conteo: Record<string, number> = {}
@@ -483,6 +796,8 @@ export const useGastosStore = defineStore('gastos', () => {
     // Estado
     gastos,
     presupuestos,
+    presupuestosPorMes,
+    configCargada,
     categorias,
     cargando,
     fechaVisual,
@@ -498,6 +813,9 @@ export const useGastosStore = defineStore('gastos', () => {
     borrarCategoria,
     categoriasGasto,
     categoriasIngreso,
+    categoriasConsumo,
+    esAhorro,
+    definirCategoriaAhorro,
 
     // Presupuestos
     actualizarPresupuesto,
@@ -516,6 +834,10 @@ export const useGastosStore = defineStore('gastos', () => {
     editarGasto,
     borrarGasto,
     getGasto,
+    confirmarMovimiento,
+    candidatosMigracion,
+    migracionPrevistosHecha,
+    migrarImportadosAPrevistos,
 
     // Navegación
     cambiarMes,
@@ -527,11 +849,33 @@ export const useGastosStore = defineStore('gastos', () => {
     movimientosDelMes,
     gastosDelMes,
     ingresosDelMes,
+    ahorrosDelMes,
     totalGastosDelMes,
     totalIngresosDelMes,
+    totalAhorroDelMes,
+    resumenMes,
+    pendientesDelMes,
     balanceDelMes,
     gastosPorCategoria,
     estadoPresupuesto,
     categoriaMasUsada,
+
+    // Ahorro y logros
+    ahorroConfig,
+    ahorroUsdDelMes,
+    fondoTotalUsd,
+    fechaEstimadaMeta,
+    guardarAhorroConfig,
+    promedios,
+    promediosEtiqueta,
+    guardarPromedios,
+    calcularPromediosDesdeDatos,
+    recortes,
+    racha,
+    cierres,
+    mesVisibleCerrando,
+    sobranteDelMes,
+    registrarCierre,
+    mesKeyDe,
   }
 })
